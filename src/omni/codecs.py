@@ -4,7 +4,8 @@ Per-file codec selection for the SATISH multi-codec container.
 Every file in an archive lands in exactly one of three lanes:
   - "omni_python"  — the trained neural engine (Python source only). All
     files using this codec share ONE combined payload (cross-file
-    context), handled entirely by engine.py — this module never touches it.
+    context), handled entirely by the engines package — this module never
+    touches it.
   - "xz_stream"    — generic lossless compression, for text-like/structured
     files with no dedicated OMNI codec yet (Markdown, YAML, JSON, HTML,
     ...). ALL such files in one archive are concatenated and compressed as
@@ -17,6 +18,12 @@ Every file in an archive lands in exactly one of three lanes:
     both on real mixed-repo content showed xz meaningfully smaller on this
     kind of text-heavy data at max settings — zstd is the faster choice,
     xz is the smaller one, and ratio is what this container optimizes for.
+  - "engine_stream" — the same files as "xz_stream" (docs, configuration, data,
+    ...), but compressed by the generation's own engine as one stream, for
+    engines that offer a generic lane (see engines/__init__.py). Which of the
+    two a file gets is decided per archive, never per file: all stream files
+    of an archive share the one payload. An archive that uses it is SATISH
+    format v4, so older omni versions refuse it instead of misreading it.
   - "store"        — no compression at all, for formats that are already
     compressed (images, archives, media) where re-compressing wastes CPU
     and can even grow the file slightly. Deliberately NOT folded into the
@@ -34,6 +41,7 @@ from pathlib import Path
 
 CODEC_OMNI_PYTHON = "omni_python"
 CODEC_GENERIC_STREAM = "xz_stream"
+CODEC_ENGINE_STREAM = "engine_stream"
 CODEC_STORE = "store"
 
 CODEC_VERSION = 1  # versions the xz_stream/store codecs; independent of the engine

@@ -8,21 +8,26 @@ OMNI command-line interface.
     omni model register/default/update
     omni version
 
-This module only ever talks to the engine through engine.py, and only ever
-talks to installed models through registry.py — see those modules' module
-docstrings for why.
+This module only ever talks to engines through the `engines` package, and only
+ever talks to installed models through registry.py — see their docstrings for
+why.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
+import secrets
+import stat
 import sys
+import textwrap
 import threading
 import time
 from collections import Counter
 from pathlib import Path
 
-from . import __version__, codecs, engine, registry, remote, satish
+from . import __version__, codecs, engines, registry, remote, satish
 
 _IGNORE_DIRS = {".git", "__pycache__", "venv", ".venv", "node_modules",
                  ".mypy_cache", ".pytest_cache", "build", "dist", ".tox"}
@@ -30,10 +35,10 @@ _IGNORE_DIRS = {".git", "__pycache__", "venv", ".venv", "node_modules",
 
 def _with_progress(label: str, fn, *args, **kwargs):
     """Runs a slow, non-interruptible engine call with a live elapsed-time
-    indicator. The engine (compress_files_lz_cost / decompress_files_lz)
-    has no internal progress callback — it's one blocking call — so this
-    can't show real percentage, only that it's still working, which is
-    enough to stop it looking stuck on anything beyond a handful of files."""
+    indicator. Engines have no internal progress callback — compress and
+    decompress are each one blocking call — so this can't show real
+    percentage, only that it's still working, which is enough to stop it
+    looking stuck on anything beyond a handful of files."""
     done = threading.Event()
     start = time.time()
 
@@ -68,17 +73,40 @@ def _collect_all_files(root: Path) -> list[Path]:
     return files
 
 
+def _fail(message: str):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _legacy_warning(neural, generation: str) -> None:
+    """Shown for any generation whose engine declares a warning."""
+    text = getattr(neural, "WARNING", None)
+    if text:
+        print(textwrap.fill(
+            f"[omni] warning: '{generation}' is a legacy generation. {text}",
+            width=79, subsequent_indent=" " * 7,
+            break_long_words=False, break_on_hyphens=False), file=sys.stderr)
+
+
+def _legacy_warning_for(entry: registry.ModelEntry) -> None:
+    """The same, right after a generation is installed. If its engine isn't
+    installed yet there is nothing to ask, and compress will show it later."""
+    try:
+        neural = engines.get(registry.engine_format_of(entry.name))
+    except engines.EngineError:
+        return
+    _legacy_warning(neural, entry.name)
+
+
 def _resolve_model(name: str | None) -> registry.ModelEntry:
     entry = registry.get(name) if name else registry.get_default()
     if entry is None:
         if name:
-            print(f"error: no model generation named '{name}' is installed.\n"
-                  f"       Run `omni models` to see what's installed.", file=sys.stderr)
-        else:
-            print("error: no OMNI model installed.\n"
-                  "       Run `omni model register <name> <year> <model.pt> "
-                  "--so <arithmetic_coder.so>` to add one.", file=sys.stderr)
-        sys.exit(1)
+            _fail(f"no model generation named '{name}' is installed.\n"
+                  f"       Run `omni model update {name}` to install it, or "
+                  f"`omni models` to see what's installed.")
+        _fail("no OMNI model installed.\n"
+              "       Run `omni model update` to install the latest generation.")
     return entry
 
 
@@ -89,7 +117,9 @@ def cmd_compress(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     if src_path.is_dir():
-        root_name = src_path.name
+        # "." and ".." have no usable name of their own: use the real folder's
+        root_name = (src_path.name if src_path.name not in ("", "..")
+                     else src_path.resolve().name or "archive")
         found = _collect_all_files(src_path)
         if not found:
             print(f"error: no files found under {src_path}", file=sys.stderr)
@@ -100,6 +130,9 @@ def cmd_compress(args: argparse.Namespace) -> None:
         file_paths = [(src_path, src_path.name)]
 
     entry = _resolve_model(args.model)
+    engine_format = registry.engine_format_of(entry.name)
+    # only what the user actually asked for; each engine has its own defaults
+    options = {} if args.min_match is None else {"min_match": args.min_match}
     print(f"[omni] compressing {len(file_paths)} file(s) with model "
           f"'{entry.name}' ({entry.year}) …")
 
@@ -115,50 +148,83 @@ def cmd_compress(args: argparse.Namespace) -> None:
     # gets an empirical check (codecs.prefer_compression) before being
     # committed to STORE, since not every "already compressed" format
     # actually is (e.g. unoptimized PNG screenshots still have real headroom).
+    #
+    # A Python file only goes to the neural engine if the engine says it can
+    # reproduce it byte for byte (can_represent). Anything else joins the
+    # lossless xz stream.
+    #
+    # A STORE candidate that has an exact twin elsewhere in the archive (the
+    # same bytes in another file, e.g. one test image copied into many
+    # folders) joins the shared stream instead: both the xz stream and the
+    # engine's stream turn a repeat into a few bytes, while storing every copy
+    # would pay for each in full. Only the encoder decides this; the archive
+    # format and every decoder are unchanged.
     python_items: list[tuple[str, bytes]] = []
     stream_items: list[tuple[str, str, bytes]] = []   # path, type, raw
     store_items: list[tuple[str, str, bytes]] = []    # path, type, raw
+    neural = model = None   # loaded only if there is a Python file
+    n_fallback = 0
+    loaded = []
     for f, rel in file_paths:
         file_type, codec = codecs.classify(f)
         raw = f.read_bytes()
+        twin_key = None if codec == codecs.CODEC_OMNI_PYTHON else (len(raw), hashlib.sha256(raw).digest())
+        loaded.append((rel, file_type, codec, raw, twin_key))
+    copies = Counter(key for *_, key in loaded if key is not None)
+    for rel, file_type, codec, raw, twin_key in loaded:
         if codec == codecs.CODEC_OMNI_PYTHON:
-            python_items.append((rel, raw))
-        elif codec == codecs.CODEC_STORE and not codecs.prefer_compression(raw):
+            if neural is None:
+                neural = engines.get(engine_format, entry.name)
+                engines.check_options(neural, options)
+                model = neural.load_model(entry.model_path)
+            if neural.can_represent(raw, model):
+                python_items.append((rel, raw))
+            else:
+                n_fallback += 1
+                stream_items.append((rel, file_type, raw))
+        elif (codec == codecs.CODEC_STORE and copies[twin_key] < 2
+              and not codecs.prefer_compression(raw)):
             store_items.append((rel, file_type, raw))
         else:
             stream_items.append((rel, file_type, raw))
 
     omni_python_payload = b""
-    stats = {"n_copies": 0}
     python_entries: list[satish.FileEntry] = []
     if python_items:
-        model = engine.load_model(entry.model_path)
-        python_sources = [raw.decode("utf-8", errors="replace") for _, raw in python_items]
-        omni_python_payload, stats = _with_progress(
-            "compressing", engine.compress_sources, python_sources, model,
-            entry.so_path, min_match=args.min_match,
+        _legacy_warning(neural, entry.name)
+        omni_python_payload = _with_progress(
+            "compressing", neural.compress, [raw for _, raw in python_items],
+            model, entry.so_path, options,
         )
-        for (rel, raw), _ in zip(python_items, python_sources):
+        for rel, raw in python_items:
             python_entries.append(satish.FileEntry(
                 path=rel, file_type="python", codec=codecs.CODEC_OMNI_PYTHON,
-                codec_version=engine.ENGINE_FORMAT_VERSION,
+                codec_version=engine_format,
                 original_size=len(raw), checksum=satish.checksum_of(raw),
             ))
 
     stream_entries: list[satish.FileEntry] = []
     generic_stream_payload = b""
+    generic_engine = None
     if stream_items:
+        generic_engine = _generic_lane_engine(
+            engine_format, entry.name, neural, sum(len(raw) for _, _, raw in stream_items))
         offset = 0
         chunks = []
         for rel, file_type, raw in stream_items:
             stream_entries.append(satish.FileEntry(
-                path=rel, file_type=file_type, codec=codecs.CODEC_GENERIC_STREAM,
-                codec_version=codecs.CODEC_VERSION,
+                path=rel, file_type=file_type,
+                codec=codecs.CODEC_ENGINE_STREAM if generic_engine else codecs.CODEC_GENERIC_STREAM,
+                codec_version=engine_format if generic_engine else codecs.CODEC_VERSION,
                 original_size=len(raw), checksum=satish.checksum_of(raw), offset=offset,
             ))
             chunks.append(raw)
             offset += len(raw)
-        generic_stream_payload = codecs.compress_stream(chunks)
+        if generic_engine:
+            generic_stream_payload = _with_progress(
+                "compressing the other files", generic_engine.compress_generic, chunks, entry.so_path)
+        else:
+            generic_stream_payload = codecs.compress_stream(chunks)
 
     store_entries: list[satish.FileEntry] = []
     store_payloads: list[bytes] = []
@@ -177,7 +243,7 @@ def cmd_compress(args: argparse.Namespace) -> None:
 
     out_path = (Path(args.out) if args.out
                 else Path(f"{root_name}{satish.extension_for(entry.name)}"))
-    packed = satish.pack(entry.name, entry.year, engine.ENGINE_FORMAT_VERSION,
+    packed = satish.pack(entry.name, entry.year, engine_format,
                           root_name, entries, omni_python_payload,
                           generic_stream_payload, store_payloads)
     out_path.write_bytes(packed)
@@ -186,13 +252,152 @@ def cmd_compress(args: argparse.Namespace) -> None:
     saving = (1 - len(packed) / orig_size) * 100 if orig_size else 0.0
     print(f"[omni] {orig_size:,} B -> {len(packed):,} B  ({saving:.1f}% saved)")
     if python_entries:
-        print(f"[omni]   {len(python_entries)} Python file(s) via neural engine "
-              f"({stats['n_copies']:,} copies)")
+        print(f"[omni]   {len(python_entries)} Python file(s) via neural engine")
+    if n_fallback:
+        print(f"[omni]   {n_fallback} Python file(s) the neural engine can't "
+              f"reproduce exactly (unusual encoding or characters) — kept "
+              f"lossless in the generic stream")
     if stream_entries:
-        print(f"[omni]   {len(stream_entries)} file(s) via shared xz stream")
+        print(f"[omni]   {len(stream_entries)} file(s) via the shared "
+              f"{'engine' if generic_engine else 'xz'} stream")
     if store_entries:
         print(f"[omni]   {len(store_entries)} file(s) stored as-is (already compressed)")
     print(f"[omni] wrote {out_path}")
+
+
+def _generic_lane_engine(engine_format: int, generation: str, neural, total: int):
+    """The engine to compress the non-Python files with, or None for the standard xz stream. An engine may offer its own
+    lane for them (compress_generic / decompress_generic, see engines/__init__.py); it is used when the engine is
+    installed and the data is no larger than the engine's GENERIC_MAX_BYTES."""
+    try:
+        if neural is None:
+            if not engines.is_installed(engine_format):
+                return None
+            neural = engines.get(engine_format, generation)
+    except engines.EngineError:
+        return None
+    if not (callable(getattr(neural, "compress_generic", None)) and callable(getattr(neural, "decompress_generic", None))):
+        return None
+    return neural if total <= getattr(neural, "GENERIC_MAX_BYTES", 0) else None
+
+
+def _decode_generic_engine(parsed: satish.ParsedSatish):
+    """Decode an "engine_stream" payload -> the concatenated bytes, or None if the data is damaged. A missing engine
+    ends the command with nothing written."""
+    stream = sorted((e for e in parsed.entries if e.codec == codecs.CODEC_ENGINE_STREAM), key=lambda e: e.offset)
+    entry = registry.get(parsed.generation)
+    if entry is None:
+        _fail(f"model generation '{parsed.generation}' is not installed.\n"
+              f"       Run `omni model update {parsed.generation}`, or register it "
+              f"manually with `omni model register`.")
+    neural = engines.get(parsed.engine_format_version, parsed.generation)
+    if not callable(getattr(neural, "decompress_generic", None)):
+        _fail(f"the installed engine for format v{parsed.engine_format_version} cannot read this archive's "
+              f"generic stream. Run `omni model update {parsed.generation}`, or upgrade omni.")
+    try:
+        return _with_progress("decompressing the other files", neural.decompress_generic,
+                              parsed.generic_stream_payload, [e.original_size for e in stream], entry.so_path)
+    except engines.EngineError:
+        raise
+    except Exception as e:  # noqa: BLE001 - the other files can still be restored
+        print(f"[omni] the engine's generic stream is damaged ({e})", file=sys.stderr)
+        return None
+
+
+def _read_archive(path: Path) -> satish.ParsedSatish:
+    try:
+        return satish.parse(path.read_bytes())
+    except ValueError as e:
+        _fail(f"{path}: {e}")
+
+
+def _destinations(parsed: satish.ParsedSatish, out: str | None):
+    """Where the files will be restored: (folder or None, one path per entry).
+    Checked for every entry before anything is written. Without --out an
+    archive can only write inside the current folder; with it, only there."""
+    entries = parsed.entries
+    if len(entries) == 1 and "/" not in entries[0].path:   # one file, under its own name
+        name = entries[0].path
+        if not out and name in (".", ".."):
+            _fail(f"the archive's file name {name!r} isn't usable — nothing restored")
+        return None, [Path(out) if out else Path(name)]
+    if out:
+        out_dir = Path(out)
+    else:
+        if parsed.root == ".." or "/" in parsed.root:
+            _fail(f"this archive asks to be restored into {parsed.root!r}, outside "
+                  f"the current folder — nothing restored. Use --out to choose "
+                  f"where it goes.")
+        out_dir = Path(parsed.root)   # "" or "." means the current folder
+    resolved = out_dir.resolve()
+    destinations = []
+    for e in entries:
+        dest = (out_dir / e.path).resolve()
+        if resolved not in dest.parents:
+            _fail(f"archive entry {e.path!r} escapes the output directory — "
+                  f"nothing restored")
+        destinations.append(dest)
+    return out_dir, destinations
+
+
+def _decode_python(parsed: satish.ParsedSatish):
+    """Decode the neural payload -> (files or None, engine). None means the
+    data couldn't be decoded. A missing engine or model, or one that doesn't
+    belong to this archive, ends the command with nothing written."""
+    sizes = [e.original_size for e in parsed.entries
+             if e.codec == codecs.CODEC_OMNI_PYTHON]
+    entry = registry.get(parsed.generation)
+    if entry is None:
+        _fail(f"model generation '{parsed.generation}' is not installed.\n"
+              f"       Run `omni model update {parsed.generation}`, or register it "
+              f"manually with `omni model register`.")
+    # the engine is chosen by the archive's own format number
+    neural = engines.get(parsed.engine_format_version, parsed.generation)
+    print(f"[omni] decompressing with model '{entry.name}' ({entry.year}) …")
+    try:
+        model = neural.load_model(entry.model_path)
+    except engines.EngineError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        _fail(f"cannot use model '{entry.name}': {e}")
+    files = mismatch = None
+    try:
+        check = getattr(neural, "verify_payload", None)
+        mismatch = check(parsed.omni_python_payload, model, sizes) if check else None
+        if not mismatch:
+            files = _with_progress(
+                "decompressing", neural.decompress,
+                parsed.omni_python_payload, model, entry.so_path,
+            )
+            if len(files) != len(sizes):
+                raise ValueError(f"expected {len(sizes)} files, got {len(files)}")
+    except engines.EngineError:
+        raise
+    except Exception as e:  # noqa: BLE001 - the other files can still be restored
+        print(f"[omni] the neural engine could not decode this archive "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        files = None
+    if mismatch:
+        _legacy_warning(neural, entry.name)
+        _fail(f"{mismatch} — nothing restored")
+    return files, neural
+
+
+def _write_file(dest: Path, content: bytes) -> None:
+    """All or nothing: written beside the destination, then moved into place, so
+    an interrupted write never leaves half a file or ruins an existing one."""
+    target = dest.resolve()
+    tmp = target.parent / f".omni-{secrets.token_hex(8)}.tmp"
+    handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(handle, "wb") as f:
+            f.write(content)
+        if target.is_file():
+            os.chmod(tmp, stat.S_IMODE(target.stat().st_mode))
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def cmd_decompress(args: argparse.Namespace) -> None:
@@ -201,78 +406,82 @@ def cmd_decompress(args: argparse.Namespace) -> None:
         print(f"error: {in_path} does not exist", file=sys.stderr)
         sys.exit(1)
 
-    parsed = satish.parse(in_path.read_bytes())
-    if parsed.engine_format_version != engine.ENGINE_FORMAT_VERSION:
-        print(f"error: this archive's engine format (v{parsed.engine_format_version}) "
-              f"isn't supported by this omni build (v{engine.ENGINE_FORMAT_VERSION}) "
-              f"— update omni", file=sys.stderr)
-        sys.exit(1)
+    parsed = _read_archive(in_path)
+    out_dir, destinations = _destinations(parsed, args.out)
 
-    python_sources: list[str] = []
+    python_files = neural = None
     if any(e.codec == codecs.CODEC_OMNI_PYTHON for e in parsed.entries):
-        entry = registry.get(parsed.generation)
-        if entry is None:
-            print(f"error: model generation '{parsed.generation}' is not installed.\n"
-                  f"       Run `omni model update`, or register it manually with "
-                  f"`omni model register`.", file=sys.stderr)
-            sys.exit(1)
-        print(f"[omni] decompressing with model '{entry.name}' ({entry.year}) …")
-        model = engine.load_model(entry.model_path)
-        python_sources = _with_progress(
-            "decompressing", engine.decompress_sources,
-            parsed.omni_python_payload, model, entry.so_path,
-        )
+        python_files, neural = _decode_python(parsed)
+    if any(e.codec == codecs.CODEC_ENGINE_STREAM for e in parsed.entries):
+        generic_stream = _decode_generic_engine(parsed)
+    else:
+        try:
+            generic_stream = codecs.decompress_stream(parsed.generic_stream_payload)
+        except Exception as e:  # noqa: BLE001
+            print(f"[omni] the generic stream is damaged ({e})", file=sys.stderr)
+            generic_stream = None
 
-    generic_stream = codecs.decompress_stream(parsed.generic_stream_payload)
-
-    single_flat_file = len(parsed.entries) == 1 and "/" not in parsed.entries[0].path
-    out_dir = None if single_flat_file else (Path(args.out) if args.out else Path(parsed.root))
-    resolved_out = out_dir.resolve() if out_dir else None
-
-    py_i = store_i = 0
-    mismatches = []
-    for e in parsed.entries:
+    py_i = store_i = written = 0
+    failed: list[str] = []
+    neural_failed = False
+    for e, dest in zip(parsed.entries, destinations):
+        content = None
         if e.codec == codecs.CODEC_OMNI_PYTHON:
-            content = python_sources[py_i].encode("utf-8")
+            if python_files is not None:
+                content = python_files[py_i]
             py_i += 1
-        elif e.codec == codecs.CODEC_GENERIC_STREAM:
-            content = generic_stream[e.offset:e.offset + e.original_size]
+        elif e.codec in (codecs.CODEC_GENERIC_STREAM, codecs.CODEC_ENGINE_STREAM):
+            if generic_stream is not None:
+                content = generic_stream[e.offset:e.offset + e.original_size]
         else:
             content = parsed.store_payloads[store_i]
             store_i += 1
 
-        if satish.checksum_of(content) != e.checksum:
-            mismatches.append(e.path)
+        # only bytes that match what was compressed ever reach the disk
+        if (content is None or len(content) != e.original_size
+                or satish.checksum_of(content) != e.checksum):
+            failed.append(e.path)
+            neural_failed = neural_failed or e.codec == codecs.CODEC_OMNI_PYTHON
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _write_file(dest, content)
+            written += 1
+        except OSError as err:
+            print(f"[omni] cannot write {dest}: {err}", file=sys.stderr)
+            failed.append(e.path)
 
-        if single_flat_file:
-            dest = Path(args.out) if args.out else Path(e.path)
-        else:
-            dest = (out_dir / e.path).resolve()
-            if resolved_out not in dest.parents:
-                print(f"error: archive entry '{e.path}' escapes the output "
-                      f"directory — refusing to write it", file=sys.stderr)
-                sys.exit(1)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
-
-    if mismatches:
-        shown = ", ".join(mismatches[:5]) + ("…" if len(mismatches) > 5 else "")
-        print(f"error: checksum mismatch on {len(mismatches)} file(s): {shown}",
-              file=sys.stderr)
+    if failed:
+        shown = ", ".join(failed[:10])
+        if len(failed) > 10:
+            shown += f" … and {len(failed) - 10} more"
+        print(f"error: {len(failed)} of {len(parsed.entries)} file(s) could not be "
+              f"restored (checksum mismatch or not decodable) and were NOT "
+              f"written: {shown}", file=sys.stderr)
+        reasons = "the archive is damaged"
+        if neural_failed:
+            reasons += (", it was made on a computer that calculates differently, "
+                        "or an older omni made it from a file it couldn't represent")
+        print(f"       Possible reasons: {reasons}.", file=sys.stderr)
+        if neural_failed:
+            _legacy_warning(neural, parsed.generation)
+        if written:
+            print(f"[omni] {written} file(s) that passed their check were restored",
+                  file=sys.stderr)
         sys.exit(1)
 
-    if single_flat_file:
-        print(f"[omni] wrote {Path(args.out) if args.out else Path(parsed.entries[0].path)}")
+    if out_dir is None:
+        print(f"[omni] wrote {destinations[0]}")
     else:
         print(f"[omni] reconstructed {len(parsed.entries)} file(s) into {out_dir}/")
 
 
 def cmd_info(args: argparse.Namespace) -> None:
     in_path = Path(args.file)
-    parsed = satish.parse(in_path.read_bytes())
+    parsed = _read_archive(in_path)
     orig_total = sum(e.original_size for e in parsed.entries)
 
-    print(f"SATISH format version : {satish.FORMAT_VERSION}")
+    print(f"SATISH format version : {parsed.format_version}")
     print(f"Model generation      : {parsed.generation} ({parsed.generation_year})")
     print(f"Engine format version : {parsed.engine_format_version}")
     print(f"Root                  : {parsed.root}")
@@ -288,26 +497,27 @@ def cmd_info(args: argparse.Namespace) -> None:
     for t, count in Counter(e.file_type for e in parsed.entries).most_common():
         print(f"  {t:<15} {count:>5}")
 
-    needs_model = any(e.codec == codecs.CODEC_OMNI_PYTHON for e in parsed.entries)
+    needs_model = any(e.codec in (codecs.CODEC_OMNI_PYTHON, codecs.CODEC_ENGINE_STREAM) for e in parsed.entries)
     entry = registry.get(parsed.generation) if needs_model else None
     print(f"\nModel installed       : "
           f"{'not needed' if not needs_model else ('yes' if entry else 'no')}")
 
 
 def cmd_version(_args: argparse.Namespace) -> None:
-    print(f"omni {__version__}  (SATISH format v{satish.FORMAT_VERSION}, "
-          f"engine format v{engine.ENGINE_FORMAT_VERSION})")
+    formats = ", ".join(f"v{v}" for v in engines.available_formats())
+    print(f"omni {__version__}  (SATISH formats v{satish.SUPPORTED_VERSIONS[0]} and v{satish.SUPPORTED_VERSIONS[-1]}, "
+          f"engine formats {formats})")
 
 
 def cmd_models(_args: argparse.Namespace) -> None:
     models = registry.list_models()
     if not models:
-        print("No models installed. Run `omni model register` to add one.")
+        print("No models installed. Run `omni model update` to install the latest generation.")
         return
     print("Installed models:\n")
     default = registry.get_default()
     for m in sorted(models, key=lambda m: -m.year):
-        tag = "   latest, default" if default and m.name == default.name else ""
+        tag = "   default" if default and m.name == default.name else ""
         print(f"  * {m.name.capitalize():<12} {m.year}{tag}")
     if default:
         print(f"\nDefault: {default.name.capitalize()}")
@@ -316,12 +526,14 @@ def cmd_models(_args: argparse.Namespace) -> None:
 def cmd_model_register(args: argparse.Namespace) -> None:
     try:
         entry = registry.register(args.name, args.year, args.model_path, args.so,
-                                   set_default=args.default)
+                                   set_default=args.default,
+                                   engine_format=args.engine_format)
     except FileNotFoundError as e:
         print(f"error: file not found: {e}", file=sys.stderr)
         sys.exit(1)
     print(f"[omni] registered '{entry.name}' ({entry.year})"
           f"{' as default' if entry.is_default else ''}")
+    _legacy_warning_for(entry)
 
 
 def cmd_model_default(args: argparse.Namespace) -> None:
@@ -334,25 +546,34 @@ def cmd_model_default(args: argparse.Namespace) -> None:
 
 
 def cmd_model_update(args: argparse.Namespace) -> None:
-    print(f"[omni] checking {remote._repo()} for the latest generation …")
+    wanted = f"generation '{args.name}'" if args.name else "the latest generation"
+    print(f"[omni] checking {remote._repo()} for {wanted} …")
     try:
-        entry = remote.update(force=args.force)
+        result = remote.update(args.name, force=args.force)
     except remote.UpdateError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
-    print(f"[omni] '{entry.name}' ({entry.year}) is installed and set as default")
+        _fail(f"{e}\n       Your installed generations and default are unchanged.")
+    entry, before, after = result.entry, result.previous_default, result.default
+    state = "is installed" if result.changed else "is already installed and up to date"
+    print(f"[omni] '{entry.name}' ({entry.year}) {state}")
+    # a change of default is always announced
+    if before and after != before:
+        print(f"[omni] default generation changed: {before} -> {after}. Archives "
+              f"made with '{before}' still open; `omni model default {before}` "
+              f"switches back.")
+    elif after != entry.name:
+        print(f"[omni] your default stays '{after}' (`omni model default "
+              f"{entry.name}` would change it)")
+    else:
+        print(f"[omni] default generation: {after}")
+    _legacy_warning_for(entry)
 
 
 def cmd_engine_install(args: argparse.Namespace) -> None:
-    try:
-        result = remote.install_engine(force=args.force)
-    except remote.UpdateError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
-    if result == "already installed":
-        print("[omni] engine already installed (use --force to reinstall)")
-    else:
-        print(f"[omni] engine installed from {result}")
+    """Kept for older instructions: `model update` installs engines itself."""
+    default = registry.get_default()
+    print("[omni] `omni model update` installs engines itself; running it now.")
+    cmd_model_update(argparse.Namespace(name=default.name if default else None,
+                                        force=args.force))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -361,9 +582,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("compress", help="Compress a file or directory")
     c.add_argument("path")
-    c.add_argument("--model", default=None, help="Model generation to use (default: latest installed)")
+    c.add_argument("--model", default=None, help="Model generation to use (default: your default generation)")
     c.add_argument("--out", default=None, help="Output archive path")
-    c.add_argument("--min-match", type=int, default=4, help="LZ minimum match length (advanced)")
+    # advanced tuning knob that only some engines understand, so not advertised
+    c.add_argument("--min-match", type=int, default=None, help=argparse.SUPPRESS)
     c.set_defaults(func=cmd_compress)
 
     d = sub.add_parser("decompress", help="Decompress a .satish_* archive")
@@ -385,25 +607,30 @@ def build_parser() -> argparse.ArgumentParser:
     msub = mg.add_subparsers(dest="model_command", required=True)
 
     mr = msub.add_parser("register", help="Register a local model as a generation (offline/dev use)")
-    mr.add_argument("name", help="Generation name, e.g. andromeda")
+    mr.add_argument("name", help="Generation name (letters and digits)")
     mr.add_argument("year", type=int)
     mr.add_argument("model_path")
     mr.add_argument("--so", default=None, help="Path to the matching arithmetic_coder shared library")
     mr.add_argument("--default", action="store_true")
+    mr.add_argument("--engine-format", type=int,
+                    default=registry.DEFAULT_ENGINE_FORMAT,
+                    help="Payload format this generation writes (default: %(default)s)")
     mr.set_defaults(func=cmd_model_register)
 
     md = msub.add_parser("default", help="Set the default model generation")
     md.add_argument("name")
     md.set_defaults(func=cmd_model_default)
 
-    mu = msub.add_parser("update", help="Fetch the latest model generation")
-    mu.add_argument("--force", action="store_true", help="Re-download even if already installed")
+    mu = msub.add_parser("update", help="Install the latest generation, with everything it needs")
+    mu.add_argument("name", nargs="?", default=None,
+                    help="a particular generation (default: the latest recommended one)")
+    mu.add_argument("--force", action="store_true", help="Re-download and reinstall even if already installed")
     mu.set_defaults(func=cmd_model_update)
 
     eg = sub.add_parser("engine", help="Manage the compression engine")
     esub = eg.add_subparsers(dest="engine_command", required=True)
 
-    ei = esub.add_parser("install", help="Install the compiled engine from the latest GitHub Release")
+    ei = esub.add_parser("install", help="Same as `model update` for your default generation")
     ei.add_argument("--force", action="store_true", help="Reinstall even if already installed")
     ei.set_defaults(func=cmd_engine_install)
 
@@ -415,7 +642,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         args.func(args)
-    except engine.EngineUnavailable as e:
+    except engines.EngineError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)
 

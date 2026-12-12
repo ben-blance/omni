@@ -1,38 +1,29 @@
 # Walkthrough
 
-`sample_project/` is a tiny two-file Python project used to demo the CLI
-end to end.
+`sample_project/` is a tiny Python project used to try the CLI end to end. Install a generation first
+(`omni model update`, see the main [README](../README.md#install)).
 
 ```
 omni compress examples/sample_project
-# [omni] compressing 2 file(s) with model 'andromeda' (2026) ...
-# [omni] wrote sample_project.satish_andromeda
+# [omni] compressing 3 file(s) with model 'kohinoor' (2027) …
+# [omni] wrote sample_project.satish_kohinoor
 
-omni info sample_project.satish_andromeda
-# SATISH format version : 1
-# Model generation      : andromeda (2026)
+omni info sample_project.satish_kohinoor
+# Model generation      : kohinoor (2027)
 # Root                  : sample_project
-# Files                 : 2
-#   - main.py
-#   - utils/greetings.py
-# ...
+# Files                 : 3
 
-omni decompress sample_project.satish_andromeda --out restored
+omni decompress sample_project.satish_kohinoor --out restored
 diff -r examples/sample_project restored   # identical
 ```
 
-Without `--out`, it reconstructs into a directory named after the original
-(`sample_project/`) instead.
+Without `--out`, it restores into a folder named after the original (`sample_project/`) in the current folder.
 
-A single loose file works the same way, without a wrapping directory:
+A single file works the same way, without a folder around it:
 
 ```
 omni compress examples/sample_project/main.py
-# -> main.satish_andromeda
+# -> main.satish_kohinoor
 
-omni decompress main.satish_andromeda
-# -> main.py   (in the current directory)
+omni decompress main.satish_kohinoor --out main_restored.py
 ```
-
-This all assumes a model generation is installed — see the main
-[README](../README.md#install) if `omni models` comes back empty.
