@@ -24,6 +24,12 @@ Every file in an archive lands in exactly one of three lanes:
     two a file gets is decided per archive, never per file: all stream files
     of an archive share the one payload. An archive that uses it is SATISH
     format v4, so older omni versions refuse it instead of misreading it.
+  - "unpacked"     — files that hold zlib/deflate data (PNG, zip and wheel files, gzip, PDF, ...), for archives
+    written with an engine format after the first (omni 0.2.2 knew only that one). The deflate data is rebuilt exactly on restore, so the archive keeps
+    the data inside it unpacked, which compresses far better (see unpack.py). All such files of an archive share
+    one block (an xz stream). The encoder decides per file, and only takes a file if its unpacked form is really
+    smaller; the others are stored or streamed as before. An archive that uses it is SATISH format v5, so older
+    omni versions refuse it instead of misreading it.
   - "store"        — no compression at all, for formats that are already
     compressed (images, archives, media) where re-compressing wastes CPU
     and can even grow the file slightly. Deliberately NOT folded into the
@@ -42,6 +48,7 @@ from pathlib import Path
 CODEC_OMNI_PYTHON = "omni_python"
 CODEC_GENERIC_STREAM = "xz_stream"
 CODEC_ENGINE_STREAM = "engine_stream"
+CODEC_UNPACKED = "unpacked"
 CODEC_STORE = "store"
 
 CODEC_VERSION = 1  # versions the xz_stream/store codecs; independent of the engine

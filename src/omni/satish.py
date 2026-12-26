@@ -20,7 +20,8 @@ three payload lanes:
     formats that are already compressed (images, archives, media).
 
 An archive made by an engine that has its own lane for those files stores them as codec "engine_stream" instead
-(one payload, written by the engine) and is format v4; every other archive stays v3.
+(one payload, written by the engine) and is format v4. Files whose zlib data was unpacked (codec "unpacked", see
+unpack.py) share one more payload, after the store payloads, and the archive is format v5. Every other archive stays v3.
 
 A checksum per file catches corruption before it's silently mis-decoded,
 independent of which lane produced that file.
@@ -33,12 +34,13 @@ import struct
 import zlib
 from dataclasses import dataclass
 
-from .codecs import CODEC_ENGINE_STREAM, CODEC_GENERIC_STREAM, CODEC_OMNI_PYTHON, CODEC_STORE
+from .codecs import CODEC_ENGINE_STREAM, CODEC_GENERIC_STREAM, CODEC_OMNI_PYTHON, CODEC_STORE, CODEC_UNPACKED
 
 MAGIC = b"SATI"
 FORMAT_VERSION = 3                 # what an archive without an engine stream is written as
 FORMAT_VERSION_ENGINE_STREAM = 4   # an archive with an "engine_stream" codec (older omni refuses it)
-SUPPORTED_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_ENGINE_STREAM)
+FORMAT_VERSION_UNPACKED = 5        # an archive with an "unpacked" codec, and the extra payload that goes with it
+SUPPORTED_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_ENGINE_STREAM, FORMAT_VERSION_UNPACKED)
 
 
 @dataclass
@@ -64,6 +66,7 @@ class ParsedSatish:
     generic_stream_payload: bytes
     store_payloads: list[bytes]  # aligned, in order, with codec=="store" entries
     format_version: int = FORMAT_VERSION
+    unpacked_payload: bytes = b""  # one block for all codec=="unpacked" entries (format v5 only)
 
 
 def extension_for(generation: str) -> str:
@@ -76,7 +79,7 @@ def checksum_of(data: bytes) -> str:
 
 def pack(generation: str, generation_year: int, engine_format_version: int,
          root: str, entries: list[FileEntry], omni_python_payload: bytes,
-         generic_stream_payload: bytes, store_payloads: list[bytes]) -> bytes:
+         generic_stream_payload: bytes, store_payloads: list[bytes], unpacked_payload: bytes = b"") -> bytes:
     manifest = zlib.compress(
         json.dumps({
             "root": root,
@@ -95,8 +98,14 @@ def pack(generation: str, generation_year: int, engine_format_version: int,
 
     out = bytearray()
     out += MAGIC
-    version = (FORMAT_VERSION_ENGINE_STREAM if any(e.codec == CODEC_ENGINE_STREAM for e in entries)
-               else FORMAT_VERSION)
+    if any(e.codec == CODEC_UNPACKED for e in entries):
+        version = FORMAT_VERSION_UNPACKED
+    elif any(e.codec == CODEC_ENGINE_STREAM for e in entries):
+        version = FORMAT_VERSION_ENGINE_STREAM
+    else:
+        version = FORMAT_VERSION
+    if unpacked_payload and version != FORMAT_VERSION_UNPACKED:
+        raise ValueError("an unpacked payload without unpacked files")
     out += struct.pack(">B", version)
     out += struct.pack(">B", len(gen_bytes)) + gen_bytes
     out += struct.pack(">H", generation_year)
@@ -107,6 +116,8 @@ def pack(generation: str, generation_year: int, engine_format_version: int,
     out += struct.pack(">I", len(store_payloads))
     for payload in store_payloads:
         out += struct.pack(">I", len(payload)) + payload
+    if version == FORMAT_VERSION_UNPACKED:
+        out += struct.pack(">I", len(unpacked_payload)) + unpacked_payload
     return bytes(out)
 
 
@@ -125,7 +136,7 @@ def parse(data: bytes) -> ParsedSatish:
     if data[4] not in SUPPORTED_VERSIONS:
         raise ValueError(
             f"unsupported SATISH format version {data[4]} "
-            f"(this omni build supports v{SUPPORTED_VERSIONS[0]} and v{SUPPORTED_VERSIONS[-1]}) — update omni"
+            f"(this omni build supports v{SUPPORTED_VERSIONS[0]} to v{SUPPORTED_VERSIONS[-1]}) — update omni"
         )
     try:
         return _parse_body(data)
@@ -164,6 +175,7 @@ def _parse_body(data: bytes) -> ParsedSatish:
     omni_python_payload = take(number(">I"))
     generic_stream_payload = take(number(">I"))
     store_payloads = [take(number(">I")) for _ in range(number(">I"))]
+    unpacked_payload = take(number(">I")) if data[4] == FORMAT_VERSION_UNPACKED else b""
     if pos != len(data):
         raise ValueError("unexpected data after the end")
 
@@ -174,16 +186,19 @@ def _parse_body(data: bytes) -> ParsedSatish:
                 and isinstance(e.file_type, str) and isinstance(e.checksum, str)
                 and isinstance(e.original_size, int) and e.original_size >= 0):
             raise ValueError("invalid file entry")
-        if e.codec not in (CODEC_OMNI_PYTHON, CODEC_GENERIC_STREAM, CODEC_ENGINE_STREAM, CODEC_STORE):
+        if e.codec not in (CODEC_OMNI_PYTHON, CODEC_GENERIC_STREAM, CODEC_ENGINE_STREAM, CODEC_STORE, CODEC_UNPACKED):
             raise ValueError(f"unknown codec {e.codec!r}")
         if (e.codec in (CODEC_GENERIC_STREAM, CODEC_ENGINE_STREAM)
                 and not (isinstance(e.offset, int) and e.offset >= 0)):
             raise ValueError("invalid stream offset")
     if sum(e.codec == CODEC_STORE for e in entries) != len(store_payloads):
         raise ValueError("stored files and their data don't match")
+    has_unpacked = any(e.codec == CODEC_UNPACKED for e in entries)
+    if has_unpacked != (data[4] == FORMAT_VERSION_UNPACKED):
+        raise ValueError("unpacked files and the archive's format version don't match")
     engine_stream = sorted((e for e in entries if e.codec == CODEC_ENGINE_STREAM), key=lambda e: e.offset)
     if engine_stream:
-        if data[4] != FORMAT_VERSION_ENGINE_STREAM:
+        if data[4] < FORMAT_VERSION_ENGINE_STREAM:
             raise ValueError("an engine stream in a format v3 archive")
         if any(e.codec == CODEC_GENERIC_STREAM for e in entries):
             raise ValueError("two kinds of generic stream in one archive")
@@ -203,4 +218,5 @@ def _parse_body(data: bytes) -> ParsedSatish:
         generic_stream_payload=generic_stream_payload,
         store_payloads=store_payloads,
         format_version=data[4],
+        unpacked_payload=unpacked_payload,
     )

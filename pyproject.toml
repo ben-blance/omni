@@ -25,3 +25,7 @@ omni = "omni.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# the pinned zlib for each platform (built from native/): omni.unpack rebuilds deflate data with it
+[tool.setuptools.package-data]
+omni = ["lib/*"]

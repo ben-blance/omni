@@ -27,7 +27,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import __version__, codecs, engines, registry, remote, satish
+from . import __version__, codecs, engines, registry, remote, satish, unpack
 
 _IGNORE_DIRS = {".git", "__pycache__", "venv", ".venv", "node_modules",
                  ".mypy_cache", ".pytest_cache", "build", "dist", ".tox"}
@@ -170,6 +170,12 @@ def cmd_compress(args: argparse.Namespace) -> None:
         raw = f.read_bytes()
         twin_key = None if codec == codecs.CODEC_OMNI_PYTHON else (len(raw), hashlib.sha256(raw).digest())
         loaded.append((rel, file_type, codec, raw, twin_key))
+    # Files that hold zlib data (PNG, zip, wheel, gzip, PDF, ...) are taken out first, if their data can be unpacked and
+    # rebuilt exactly (unpack.py): what is left goes on as described above.
+    unpacked_items: list[tuple[str, str, bytes]] = []
+    unpacked_payload = b""
+    if _unpacking_allowed(engine_format):
+        loaded, unpacked_items, unpacked_payload = _unpack_files(loaded)
     copies = Counter(key for *_, key in loaded if key is not None)
     for rel, file_type, codec, raw, twin_key in loaded:
         if codec == codecs.CODEC_OMNI_PYTHON:
@@ -236,16 +242,21 @@ def cmd_compress(args: argparse.Namespace) -> None:
             original_size=len(raw), checksum=satish.checksum_of(raw),
         ))
 
+    unpacked_entries = [satish.FileEntry(
+        path=rel, file_type=file_type, codec=codecs.CODEC_UNPACKED, codec_version=unpack.CODEC_VERSION,
+        original_size=len(raw), checksum=satish.checksum_of(raw),
+    ) for rel, file_type, raw in unpacked_items]
+
     # Reassemble in the original walk order so `omni info` lists files the
     # way a user would expect to see them, not grouped by lane.
-    by_path = {e.path: e for e in python_entries + stream_entries + store_entries}
+    by_path = {e.path: e for e in python_entries + stream_entries + store_entries + unpacked_entries}
     entries = [by_path[rel] for _, rel in file_paths]
 
     out_path = (Path(args.out) if args.out
                 else Path(f"{root_name}{satish.extension_for(entry.name)}"))
     packed = satish.pack(entry.name, entry.year, engine_format,
                           root_name, entries, omni_python_payload,
-                          generic_stream_payload, store_payloads)
+                          generic_stream_payload, store_payloads, unpacked_payload)
     out_path.write_bytes(packed)
 
     orig_size = sum(e.original_size for e in entries)
@@ -260,9 +271,58 @@ def cmd_compress(args: argparse.Namespace) -> None:
     if stream_entries:
         print(f"[omni]   {len(stream_entries)} file(s) via the shared "
               f"{'engine' if generic_engine else 'xz'} stream")
+    if unpacked_entries:
+        print(f"[omni]   {len(unpacked_entries)} file(s) with their zlib data unpacked (rebuilt exactly on restore)")
     if store_entries:
         print(f"[omni]   {len(store_entries)} file(s) stored as-is (already compressed)")
     print(f"[omni] wrote {out_path}")
+
+
+def _unpacking_allowed(engine_format: int) -> bool:
+    """Unpacked files need SATISH v5, which omni 0.2.2 cannot read. Archives of the first engine format are written
+    exactly as 0.2.2 wrote them, so that 0.2.2 can still open them; every later format may use it. OMNI_UNPACK=0
+    turns it off (the archives are then larger, and nothing else changes)."""
+    return (engine_format > registry.DEFAULT_ENGINE_FORMAT
+            and os.environ.get("OMNI_UNPACK", "").strip().lower() not in ("0", "off", "no", "false"))
+
+
+def _unpack_files(loaded):
+    """-> (the files that are left, the files taken as (path, type, bytes), the block). See unpack.py."""
+    candidates = [i for i, item in enumerate(loaded)
+                  if item[2] != codecs.CODEC_OMNI_PYTHON and unpack.may_unpack(item[3])]
+    if not candidates:
+        return loaded, [], b""
+    try:
+        back = unpack.backend()
+        block, taken = _with_progress("looking inside files that hold compressed data", unpack.pack_files,
+                                      [(loaded[i][0], loaded[i][3]) for i in candidates], back)
+    except unpack.UnpackError as e:
+        print(f"[omni] note: the data inside PNG, zip and similar files is left as it is ({e})", file=sys.stderr)
+        return loaded, [], b""
+    taken = {candidates[k] for k in taken}
+    items = [(loaded[i][0], loaded[i][1], loaded[i][3]) for i in sorted(taken)]
+    return [item for i, item in enumerate(loaded) if i not in taken], items, block
+
+
+def _decode_unpacked(parsed: satish.ParsedSatish):
+    """The bytes of every "unpacked" entry, in order; None for a file that could not be rebuilt exactly (the reason is
+    printed). The other files are still restored."""
+    wanted = [e.path for e in parsed.entries if e.codec == codecs.CODEC_UNPACKED]
+    try:
+        block = unpack.Block(parsed.unpacked_payload)
+        back = unpack.backend()
+        if block.names() != wanted:
+            raise unpack.UnpackError("its files are not the ones the archive lists")
+    except unpack.UnpackError as e:
+        print(f"[omni] the unpacked files cannot be restored ({e})", file=sys.stderr)
+        return [None] * len(wanted)
+    results = _with_progress("rebuilding unpacked files", lambda: list(block.files(back)))
+    problems = [problem for _, _, problem in results if problem]
+    for problem in problems[:3]:
+        print(f"[omni] {problem}", file=sys.stderr)
+    if len(problems) > 3:
+        print(f"[omni] … and {len(problems) - 3} more files that could not be rebuilt", file=sys.stderr)
+    return [raw for _, raw, _ in results]
 
 
 def _generic_lane_engine(engine_format: int, generation: str, neural, total: int):
@@ -421,9 +481,11 @@ def cmd_decompress(args: argparse.Namespace) -> None:
             print(f"[omni] the generic stream is damaged ({e})", file=sys.stderr)
             generic_stream = None
 
-    py_i = store_i = written = 0
+    unpacked_files = (_decode_unpacked(parsed)
+                      if any(e.codec == codecs.CODEC_UNPACKED for e in parsed.entries) else [])
+    py_i = store_i = unpacked_i = written = 0
     failed: list[str] = []
-    neural_failed = False
+    neural_failed = unpack_failed = False
     for e, dest in zip(parsed.entries, destinations):
         content = None
         if e.codec == codecs.CODEC_OMNI_PYTHON:
@@ -433,6 +495,9 @@ def cmd_decompress(args: argparse.Namespace) -> None:
         elif e.codec in (codecs.CODEC_GENERIC_STREAM, codecs.CODEC_ENGINE_STREAM):
             if generic_stream is not None:
                 content = generic_stream[e.offset:e.offset + e.original_size]
+        elif e.codec == codecs.CODEC_UNPACKED:
+            content = unpacked_files[unpacked_i]
+            unpacked_i += 1
         else:
             content = parsed.store_payloads[store_i]
             store_i += 1
@@ -442,6 +507,7 @@ def cmd_decompress(args: argparse.Namespace) -> None:
                 or satish.checksum_of(content) != e.checksum):
             failed.append(e.path)
             neural_failed = neural_failed or e.codec == codecs.CODEC_OMNI_PYTHON
+            unpack_failed = unpack_failed or e.codec == codecs.CODEC_UNPACKED
             continue
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -459,6 +525,8 @@ def cmd_decompress(args: argparse.Namespace) -> None:
               f"restored (checksum mismatch or not decodable) and were NOT "
               f"written: {shown}", file=sys.stderr)
         reasons = "the archive is damaged"
+        if unpack_failed:
+            reasons += ", or omni's zlib or image library gives different results on this computer (see above)"
         if neural_failed:
             reasons += (", it was made on a computer that calculates differently, "
                         "or an older omni made it from a file it couldn't represent")

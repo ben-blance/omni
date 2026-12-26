@@ -18,7 +18,8 @@ compress` pack a whole project — source code, docs, configs, images,
 whatever — into one archive without silently discarding anything, even
 though only Python source has a trained neural codec today.
 
-Files land in one of three payload **lanes** (the generic lane has two forms, below):
+Files land in one of four payload **lanes** (the generic lane has two forms, below; the fourth, *unpacked*, is only
+written by generations after Andromeda):
 
 - **Python** (`.py`, `.pyi`) — all such files share ONE combined payload,
   encoded by the trained engine with full cross-file context. This is the
@@ -42,6 +43,18 @@ Files land in one of three payload **lanes** (the generic lane has two forms, be
   encoder only: a file with an exact twin elsewhere in the archive (the same
   bytes in another file) goes to the shared stream, because a repeat costs a
   few bytes there but a full copy when stored. Decoders need nothing for this.
+- **Unpacked** (PNG images, gzip, zip-based files such as `.zip`, `.whl`, `.jar`, and PDF) — these files hold data
+  compressed with zlib's "deflate", which no compressor can shrink much further. Where deflate can be run again to give
+  back **the same bytes**, the archive keeps the data unpacked instead, which compresses far better, plus a short recipe
+  (the deflate settings and where each stream sits) that rebuilds the original file exactly. All such files of an
+  archive share ONE block, itself an xz stream. Restoring runs deflate again with the zlib 1.3.1 that omni ships
+  (identical output on every platform omni supports; the system's zlib is never used, it differs between computers)
+  and checks the CRC-32 of every rebuilt file. The encoder decides per file and takes it only if the unpacked form is
+  really smaller than the file as it is; everything else stays in the lanes above. Archives of the first engine format
+  (Andromeda) never use this lane, so omni 0.2.2 can still open them. The pixels of PNG images (up to 500 MB of pixel
+  bytes per archive) are not left to xz but coded by omni's own image model, which is done in integers only and gives the
+  same bytes on every computer (about a third smaller than xz on the images of the projects measured); the block then has
+  the second layout below.
 
 A checksum per file catches corruption before it's silently mis-decoded,
 independent of which lane produced that file.
@@ -54,7 +67,7 @@ the start of the file.
 | field | type | size | notes |
 |---|---|---|---|
 | magic | bytes | 4 | always `b"SATI"` |
-| format_version | uint8 | 1 | `3`, or `4` if the archive has an `engine_stream` entry (see Versioning). Older omni versions refuse `4` instead of misreading it |
+| format_version | uint8 | 1 | `3`; `4` if the archive has an `engine_stream` entry; `5` if it has an `unpacked` entry (see Versioning). Older omni versions refuse `4` and `5` instead of misreading them |
 | generation_len | uint8 | 1 | length of the generation name in bytes |
 | generation | utf-8 bytes | `generation_len` | lowercased model generation name, e.g. `"andromeda"` |
 | generation_year | uint16 | 2 | e.g. `2026` |
@@ -68,10 +81,44 @@ the start of the file.
 | n_store | uint32 | 4 | number of stored (uncompressed) file payloads that follow |
 | (repeated `n_store` times) payload_len | uint32 | 4 | length of this payload |
 | (repeated `n_store` times) payload | bytes | `payload_len` | this file's own raw bytes |
+| unpacked_payload_len | uint32 | 4 | **format v5 only**: length of the unpack block |
+| unpacked_payload | bytes | `unpacked_payload_len` | **format v5 only**: the unpack block, below |
 
 The `n_store` payloads appear in the **same order** their manifest entries
 do, skipping any entry whose codec isn't `store`.
 
+### The unpack block (format v5)
+
+Two layouts exist; a reader takes both. A block without PNG pixels coded by the image model is a **UNP1** block, written
+exactly as before the image model existed; a block with at least one such image is a **UNP2** block.
+
+**UNP1:** `b"UNP1"`, a uint8 `n` and `n` ASCII bytes naming the zlib the block was made with (for example `omni 1.3.1`),
+then one xz stream. Its content, with varints (7 bits per byte, low bits first) where numbers are written: the number of files; per
+file its name, original size, CRC-32, and the lengths of its recipe, skeleton and unpacked data; then all recipes, all
+skeletons and all unpacked data, each in file order. The files are those of the manifest entries with codec `unpacked`,
+in manifest order. A *skeleton* is the file with its deflate streams cut out (headers, chunk names, checksums, stored
+members); a *recipe* says, per stream, the deflate settings (level, memory level, strategy, window bits), the length of
+the unpacked data, and where in the skeleton the rebuilt stream goes. The reference implementation is `src/omni/unpack.py`.
+
+**UNP2:** `b"UNP2"`, a uint8 `n` and `n` ASCII bytes naming the zlib and the image coder, `"<zlib version>; img <version>"`
+(for example `omni 1.3.1; img 1`), a uint64 (big endian) `L`, the xz stream (`L` bytes), then the coded pixels of the
+images, one stream after the other, in file order. The content of the xz stream is as in UNP1 with one change: after the five
+numbers of a file (original size, CRC-32, and the lengths of recipe, skeleton and unpacked data) comes one more varint,
+`kind`. `0` is an ordinary file, as in UNP1. For a PNG image whose pixels are coded by the image model `kind` is `1`, `2` or
+`3`, and three more varints follow: the bytes per row of pixels, the bytes per pixel (at least 1, at most 8; a pixel is
+rounded up to whole bytes) and the length of its coded pixels. The "unpacked data" of such a file in the xz stream is then
+only the filter byte of every PNG row (one byte per row); the pixels are in the coded stream:
+
+| kind | what the coded stream is |
+|---|---|
+| 1 | the pixel bytes of the image, as they are, coded by the model |
+| 2 | each pixel byte minus the LOCO-I (median edge) prediction from its neighbours, coded by the model |
+| 3 | stored: the pixel bytes themselves (the model made them no smaller) |
+
+The model, its integer arithmetic and its tables are fixed by the image coder version (`img 1`): a reader whose image
+coder has another version, or none, restores every file except the modelled images and says so; it never writes a wrong
+file (the CRC-32 of every rebuilt file is checked). On restore the pixels are decoded, filtered again with the recorded
+filter bytes and the deflate streams of the recipe are run again with the pinned zlib.
 ### Manifest JSON shape
 
 ```json
@@ -111,7 +158,8 @@ do, skipping any entry whose codec isn't `store`.
 (decompressed) bytes — checked after decoding, regardless of codec.
 `offset` only appears on `xz_stream` and `engine_stream` entries: it's this file's start
 position within the *decompressed* generic stream (read `original_size`
-bytes from there to recover it).
+bytes from there to recover it). An `unpacked` entry has no offset: it is matched to the
+unpack block by its place in the manifest (and its name, which must agree).
 
 ## Codecs
 
@@ -120,6 +168,7 @@ bytes from there to recover it).
 | `omni_python` | trained neural engine, cross-file context | yes |
 | `xz_stream` | shared xz/LZMA compression across all such files in the archive | no |
 | `engine_stream` | the same files compressed as one stream by the generation's engine (`codec_version` is the engine format). An archive never mixes it with `xz_stream`; the entries follow each other with no gaps in `offset` order | the engine and the generation's coder, not the neural model |
+| `unpacked` | the file's zlib data is stored unpacked in the archive's unpack block (`codec_version` is the block layout: `1` = UNP1 only, `2` = UNP1 or UNP2) and rebuilt exactly on restore; written only by generations after Andromeda | no |
 | `store` | no compression — already-compressed formats (images, archives, media) | no |
 
 `codec` + `type` together say why a codec was chosen: `yaml` + `store`
@@ -139,9 +188,10 @@ exists) would produce a new archive, not mutate the old one.
 
 ## Versioning and forward compatibility
 
-The container version is `3`, except that an archive containing an `engine_stream` entry is written as `4`, so a program
-that only knows `3` says "unsupported SATISH format version 4 — update omni" instead of misreading it. Archives
-without such entries (everything the Andromeda generation writes) stay `3`.
+The container version is `3`, except that an archive containing an `engine_stream` entry is written as `4`, and one
+containing an `unpacked` entry as `5` (it may hold `engine_stream` entries too), so a program that only knows `3` says
+"unsupported SATISH format version 5 — update omni" instead of misreading it. Archives without such entries
+(everything the Andromeda generation writes) stay `3`.
 
 Two independent version numbers exist on purpose:
 
