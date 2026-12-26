@@ -8,7 +8,7 @@
 
 OMNI is a neural compressor for Python source code: a trained sequence model predicts the code. On Python code it makes
 smaller archives than `zip`, `tar+xz` and [Kanzi](https://github.com/flanglet/kanzi-go) (a strong general-purpose
-compressor), and is far slower. On whole projects, with every file packed, it was smaller than `zip`, `tar+xz` and
+compressor), and is far slower. On whole projects, with every file packed, it was smaller than `tar+xz` and
 Andromeda on all twelve we measured, and smaller than Kanzi on nine of them (by up to 28%, the most on projects that hold many PNG, zip or similar files);
 on the other three it was 0.4% to 3.2% larger. On eleven further, mostly small projects that were not used to develop it,
 it was 0.4% smaller than Kanzi in total (smaller on seven, larger on four) and smaller than `tar+xz` and Andromeda on all
@@ -183,7 +183,7 @@ the share of its bytes that sit in such files, and how Koh-i-Noor's archive comp
 | urllib3 | 1% | +0.9% |
 | trio | 0.1% | +3.2% |
 
-- **Where it excels:** projects that ship compressed data. With a fifth or more of the bytes in such files, the archive was
+- **Where it excels:** projects that ship compressed data. With about a fifth or more of the bytes in such files, the archive was
   11% to 28% smaller than Kanzi's (the PNG-heavy ones gain further from the image model, see above). It is also smaller
   than `tar+xz` and than Andromeda on every project, and smaller than Kanzi on Python source (first table).
 - **Where it does not:** projects that hold almost none, such as trio, urllib3 and attrs. There it is about level with

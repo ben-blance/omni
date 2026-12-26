@@ -70,9 +70,9 @@ compress and 44 to restore).
 
 It used about 380 MB of memory on the small samples (Andromeda about 270 MB). Memory grows with the size of the input:
 a 6 MB project needed about 0.8 GB (Andromeda about 1.3 GB), and an 8 MB project about 1.1 GB. A whole project of
-23.6 MB (sphinx, 2,059 files, 5 MB of them Python) took 21 minutes to compress and 12 to restore, with about 0.8 GB.
+23.6 MB (sphinx, 2,059 files, 5 MB of them Python) took 23 minutes to compress and 13 to restore, with about 0.9 GB.
 
-Whole projects, twelve of them from 1.8 MB to 164 MB, one after another on the same laptop: 2.6 minutes to compress and
+Whole projects, twelve of them from 1.8 MB to 164 MB, one after another on the same laptop: 2.7 minutes to compress and
 1.6 to restore for the smallest, 41 and 17 minutes for the largest (arcade, 164 MB in 2,490 files, 556 of them unpacked),
 and 59 and 32 minutes for matplotlib (61 MB in 4,584 files, 485 unpacked). Peak memory was 0.42 to 0.8 GB on the
 projects up to 9 MB (flask restoring: 0.78 GB; sphinx, 23.6 MB, 0.94 GB) and between 1.1 and 1.5 GB on the four that are
@@ -84,7 +84,7 @@ holds a table of up to 256 MB per image it is working on (up to 512 MB at a time
 Compared with unpacking alone it added 11 minutes to compress and 6 to restore on arcade (500 MB of pixels coded),
 about 1 and 5 on matplotlib (448 MB), 2.5 and 2 on pillow (63 MB), and under 2 minutes each way on every other project;
 restoring needs up to about 0.5 GB more memory than unpacking alone (matplotlib 1.35 GB, pillow 1.14 GB, arcade 1.2 GB).
-Projects without PNG images (poetry, virtualenv, trio) are not affected: the archives are the same, to the byte.
+Projects without PNG images (poetry, virtualenv, trio) are not affected: the archives are the same to within one byte.
 
 ## What gets compressed how
 
