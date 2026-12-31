@@ -26,7 +26,9 @@ If another generation is still your default, add `--model kohinoor` to `omni com
   results on every processor. In our tests of that engine, archives restored correctly on Linux (x86-64 and ARM64),
   macOS (Apple Silicon) and Windows (x86-64).
 - **Damage is detected before decompressing.**
-- **Slower to compress, and more memory on small inputs.** See below.
+- **Faster, and more memory on small inputs.** On the two small samples it compressed in 0.33 to 0.42 of Andromeda's time and
+  restored in 0.68; on the nine benchmark projects it compressed in about a quarter of Andromeda's time. It needs about
+  400 MB on small inputs (Andromeda about 270 MB). See below.
 
 ## Compared with Kanzi
 
@@ -57,34 +59,113 @@ Every file of every archive was restored and compared byte for byte. The full ta
 
 ## Size, speed and memory
 
-Measured on a laptop (the engine used 4 threads). Times are for the whole command, the median of three runs.
+Measured on 29 and 30 December 2026 (omni 0.2.3) on a laptop with 16 threads and 7.7 GB of memory (about 5.5 GB of it free),
+with nothing else running. Times are for the whole command: the median of three runs for the small samples, one run for each project. Peak memory is the largest
+of the processes the command started.
 
-| Sample | Archive size | Compress | Decompress |
+| Sample | Archive size | Compress | Decompress | Peak memory |
+|---|---|---|---|---|
+| Ordinary code, 36 KB | 12.9% smaller than Andromeda | 3.3 s (0.42× Andromeda) | 5.4 s (0.68×) | 407 MB (Andromeda 274 MB) |
+| Data tables, 46 KB | 47.1% smaller than Andromeda | 3.7 s (0.33×) | 7.4 s (0.68×) | 414 MB (Andromeda 269 MB) |
+
+Neural compression is slow next to ordinary compressors: roughly 23 KB of Python per second to compress and 10 to restore.
+On the Python files of the nine benchmark projects (17 MB), one after another, Koh-i-Noor took 12.2 minutes to compress and
+28.0 to restore, with at most 1.07 GB of memory (the largest, pydantic: 4.2 and 10.0 minutes). Andromeda took 47 and 46
+minutes on the same laptop.
+
+Whole projects, twelve of them from 1.8 MB to 164 MB, one after another on the same laptop, with omni choosing how to run
+(see [Running within the memory you have](#running-within-the-memory-you-have)):
+
+| project | all files | compress | peak memory | restore | peak memory |
+|---|---|---|---|---|---|
+| flask | 1.81 MB | 0.7 min | 1,005 MB | 1.1 min | 859 MB |
+| attrs | 2.03 MB | 0.5 min | 555 MB | 1.0 min | 490 MB |
+| urllib3 | 2.21 MB | 0.9 min | 773 MB | 2.1 min | 551 MB |
+| trio | 2.43 MB | 1.4 min | 701 MB | 3.0 min | 531 MB |
+| httpx | 3.32 MB | 1.2 min | 820 MB | 1.0 min | 664 MB |
+| poetry | 8.85 MB | 1.8 min | 763 MB | 4.6 min | 569 MB |
+| sphinx | 23.57 MB | 3.6 min | 1,647 MB | 10.6 min | 1,047 MB |
+| virtualenv | 5.98 MB | 1.1 min | 718 MB | 2.8 min | 530 MB |
+| pip | 16.16 MB | 8.9 min | 1,630 MB | 19.9 min | 982 MB |
+| pillow | 73.52 MB | 4.8 min | 1,475 MB | 5.6 min | 1,170 MB |
+| matplotlib | 61.06 MB | 22.7 min | 1,806 MB | 21.5 min | 1,582 MB |
+| arcade | 164.08 MB | 22.3 min | 1,926 MB | 10.0 min | 1,610 MB |
+
+The first seven took 10.1 minutes to compress and 23.4 to restore, the five others 59.7 and 59.8. omni ran everything side
+by side except matplotlib's compress, which it ran one after the other because side by side would have needed more than
+half of the free memory. Every file of every archive was restored and compared byte for byte, and the archives are the
+same size as in the [README](../../README.md#benchmark) tables. Times on this laptop vary by about 20% from one run to the next.
+
+The image model works at about 0.8 MB of pixels per second and holds a table of up to 256 MB per image it is working on (up
+to 512 MB at a time, and when restoring a few images ahead). Looking inside PNG, zip and similar files and coding the pixels
+of PNG images is a part of the work of its own (the unpack lane), which runs beside the neural engine when memory allows. Run
+on its own it took under a minute on eight of the twelve projects, 2.5 minutes on sphinx and pillow, 12 on matplotlib and 20 on
+arcade to compress. Restoring, it took 1.7 minutes on sphinx, 1.5 on pillow, 9.3 on matplotlib and 10.3 on arcade. Its memory grows with the number of PNG images: on its own it added 65 MB (trio, one PNG file) to
+1,032 MB (matplotlib, 1,419 PNG files) on top of the files omni had already read. Projects without PNG images (poetry,
+virtualenv, trio) are not affected: the archives are the same to within one byte.
+
+## Running within the memory you have
+
+`omni compress` and `omni decompress` do up to three kinds of work that do not depend on each other: the neural engine codes
+the Python files, one part looks inside PNG, zip and similar files (and codes the pixels of PNG images), and one part codes
+all the other files. omni can run them in three ways. **Every way writes the same archive and restores the same files** (on
+every project we ran, each way we tried gave the same archive, byte for byte); they differ in time and in memory:
+
+| Way | What runs | Time and memory |
+|---|---|---|
+| **Side by side** | the kinds of work at once | the fastest, and the most memory: it holds all of them at once |
+| **One after the other** | the same work, in turn | slower when a project holds more than Python files; the memory of the biggest part |
+| **Low memory** (compress only) | one after the other, and the neural engine codes the Python files in a slower way that needs less memory | the slowest, and the least memory |
+
+Restoring has the first two ways. Compressing each of six projects in each way (the side-by-side figures are from the runs
+where omni chose that way itself, the others were forced with `OMNI_LANES`; times are medians, memory is the highest peak
+among the runs):
+
+| project | side by side | one after the other | low memory |
 |---|---|---|---|
-| Ordinary code, 36 KB | 12.9% smaller than Andromeda | 10 s (1.4× Andromeda) | 6.7 s (0.9×) |
-| Data tables, 46 KB | 47.1% smaller than Andromeda | 14 s (1.4×) | 8.9 s (0.8×) |
+| flask | 0.7 min, 1,005 MB | 1.2 min, 837 MB | 3.5 min, 837 MB |
+| sphinx | 3.6 min, 1,647 MB | 6.4 min, 1,075 MB | 21.2 min, 938 MB |
+| pip | 8.9 min, 1,630 MB | 9.3 min, 1,572 MB | 24.0 min, 1,089 MB |
+| pillow | 4.8 min, 1,475 MB | 5.2 min, 1,308 MB | 16.2 min, 1,231 MB |
+| matplotlib | 17.0 min, 2,745 MB (measured on 28 December) | 22.8 min, 1,862 MB | 52.3 min, 1,274 MB |
+| arcade | 22.3 min, 1,926 MB | 25.2 min, 1,498 MB | 38.9 min, 1,461 MB |
 
-Neural compression is slow: expect a few kilobytes per second. On large inputs, whole projects took Koh-i-Noor 1.5
-times as long as Andromeda to compress and about the same time to restore (all nine benchmark projects: 72 minutes to
-compress and 44 to restore).
+Restoring one after the other instead of side by side: sphinx 9.6 min and 941 MB (side by side 10.6 min and 1,047 MB), pillow
+5.8 min and 989 MB (5.6 min and 1,170 MB), arcade 13.8 min and 1,103 MB (10.0 min and 1,610 MB).
 
-It used about 380 MB of memory on the small samples (Andromeda about 270 MB). Memory grows with the size of the input:
-a 6 MB project needed about 0.8 GB (Andromeda about 1.3 GB), and an 8 MB project about 1.1 GB. A whole project of
-23.6 MB (sphinx, 2,059 files, 5 MB of them Python) took 23 minutes to compress and 13 to restore, with about 0.9 GB.
+**How omni chooses.** When the command starts, omni reads the free memory (the smaller of what the system says can be used
+without swapping and what is left under a container's limit) and estimates what each way needs for these files. It takes the
+fastest way whose estimate is at most half of the free memory, and says so on screen when that is not side by side.
 
-Whole projects, twelve of them from 1.8 MB to 164 MB, one after another on the same laptop: 2.7 minutes to compress and
-1.6 to restore for the smallest, 41 and 17 minutes for the largest (arcade, 164 MB in 2,490 files, 556 of them unpacked),
-and 59 and 32 minutes for matplotlib (61 MB in 4,584 files, 485 unpacked). Peak memory was 0.42 to 0.8 GB on the
-projects up to 9 MB (flask restoring: 0.78 GB; sphinx, 23.6 MB, 0.94 GB) and between 1.1 and 1.5 GB on the four that are
-16 MB or more and hold much compressed data (pip, pillow, matplotlib, arcade; the highest, arcade compressing, 1.51 GB).
-Times on this laptop vary by about 20% from one run to the next.
+- If no way fits in half, it takes the one that needs least, as long as that is at most 85% of the free memory, and prints a
+  warning. This is a best effort, not a guarantee: the system may still stop the command if other programs take memory.
+- If even that is over 85%, omni asks in a terminal (the default answer is no). Where nobody can be asked, it stops and
+  says so; `--yes` (`-y`) goes on anyway.
+- Where the free memory cannot be read, compress takes the way that needs least and restore runs one after the other, and
+  omni says so once.
+- A part of the work is started beside the running ones only if its own estimate also fits beside what the running ones may
+  still take; otherwise it waits for them.
+- `-v` (`--verbose`) shows what omni found, what each way would need, which it chose and how long each part took.
+  `OMNI_MEMORY_MB` tells omni how much memory it may count on instead of reading it, and `OMNI_LANES` chooses the way by hand
+  (`side-by-side`, `one-after-the-other` or `low-memory`); see Settings.
 
-The image model adds time and memory in proportion to the pixels it codes, because it works at about 0.8 MB per second and
-holds a table of up to 256 MB per image it is working on (up to 512 MB at a time, and when restoring a few images ahead).
-Compared with unpacking alone it added 11 minutes to compress and 6 to restore on arcade (500 MB of pixels coded),
-about 1 and 5 on matplotlib (448 MB), 2.5 and 2 on pillow (63 MB), and under 2 minutes each way on every other project;
-restoring needs up to about 0.5 GB more memory than unpacking alone (matplotlib 1.35 GB, pillow 1.14 GB, arcade 1.2 GB).
-Projects without PNG images (poetry, virtualenv, trio) are not affected: the archives are the same to within one byte.
+**What the measurements show, and what they do not.**
+
+- The estimates are predictions made before the work starts, from the size of the Python files and from whether there are files
+  to look inside. In all 24 runs where omni chose the way (twelve projects, compress and restore), the estimate of the way it
+  chose was above the measured peak: the peak was 34% to 97% of it.
+- For the two slower ways it was not always so. Of 19 runs (16 compress, 3 restore), 7 compress runs peaked above the estimate,
+  by 3% to 20%: four on pillow and three on arcade, both projects that hold many PNG images. No restore was above its
+  estimate. For a project with many PNG images, treat the estimate of these two ways as up to about 20% low. The cause is only
+  partly known: on arcade (949 MB) and matplotlib (1,032 MB) the part that looks inside the images needed, on its own, more than
+  omni allows for it (760 MB); on pillow (739 MB) it did not, and we could not show what else adds up.
+- The largest peak in the 24 runs where omni chose was 35% of the memory that was free when the command started (arcade, compress,
+  1,926 MB of 5,458 MB). The cases where memory is tight (an estimate above half of the free memory) were tested with made-up
+  memory sizes, not in real runs, so the 85% limit has not been checked against a real machine that is short of memory.
+- All these figures were measured on one Linux x86-64 laptop. On macOS and Windows omni reads the free memory with the
+  system's own calls: on every platform our tests run on (Linux x86-64 and ARM64, macOS Apple Silicon and Intel, Windows x86-64
+  and ARM64) we checked that it reads a plausible figure and that the choice follows it, but memory peaks were not measured
+  there.
 
 ## What gets compressed how
 
@@ -137,11 +218,13 @@ Every restored file is checked against the original before it is written.
 
 ## Settings
 
-You normally don't need these. The first two don't change what ends up in an archive.
+You normally don't need these. The first four don't change what ends up in an archive.
 
 | Environment variable | Effect |
 |---|---|
-| `OMNI_THREADS` | Number of engine threads. By default up to 4, never more than your CPUs |
+| `OMNI_THREADS` | Number of engine threads. By default up to 8, never more than your CPUs, and fewer while other programs keep the processor busy (omni measures what is fastest). A number set here is used as it is |
 | `OMNI_ENGINE_BUILD` | `baseline`, `haswell` or `avx512`. By default the best one your processor supports |
+| `OMNI_MEMORY_MB` | How many MB of memory omni may count on, instead of the free memory it reads. For a shared machine, or a limit omni cannot see |
+| `OMNI_LANES` | `side-by-side`, `one-after-the-other` or `low-memory`: choose the way by hand instead of from the free memory (`low-memory` applies to compress only; restore then runs one after the other) |
 | `OMNI_UNPACK` | Set to `0` to leave the data inside PNG, zip and similar files as it is: faster, and archives are larger when a project holds many such files. The archives open with every omni 0.2.3 |
 | `OMNI_UNPACK_IMAGES` | Set to `0` to keep unpacking but leave the pixels of PNG images to `xz` instead of the image model: faster (the model codes about 0.8 MB of pixels per second), and the archives are larger when a project holds many or large images. The archives open with every omni 0.2.3 |

@@ -61,6 +61,8 @@ original code, so **higher is better**.
 | pydantic | 6.24 MB | 91.7% | 87.8% | 91.4% | 88.4% | 80.0% |
 | **all nine** | 17.03 MB | 90.2% | 86.2% | 89.7% | 86.3% | 78.1% |
 
+*Measured: Kanzi 2.6.0 (`-l 9`), `tar+xz` (`-9e`) and `zip` (level 9) on 29 November 2026; Koh-i-Noor and Andromeda on 5 December 2026. Koh-i-Noor's archives were made again on 28 and 30 December 2026 (omni 0.2.3) and are byte for byte the same.*
+
 How Koh-i-Noor's archives compare:
 
 - **With [Kanzi](https://github.com/flanglet/kanzi-go),** a much stronger compressor than `zip` or `tar+xz`: smaller on
@@ -76,17 +78,19 @@ that way (urllib3, trio, aiohttp, poetry, sphinx, hypothesis, xarray and twisted
 Koh-i-Noor was smaller than Kanzi on all eight, by 0.7% to 7.1%, and 2.0% smaller in total. Projects with more than
 8 MB of Python have not been tested; the lead over Kanzi may be smaller there, or gone.
 
-Neural compression is slow, a few kilobytes of Python per second. Time for all nine projects on a laptop, one after
-another:
+Neural compression is slow, roughly 23 KB of Python per second to compress and 10 to restore. Time for all nine projects
+on a laptop, one after another:
 
 | | Koh-i-Noor | Andromeda | Kanzi | tar+xz | zip |
 |---|---|---|---|---|---|
-| Compress | 72 min | 47 min | 13 s | 8 s | 1 s |
-| Restore | 44 min | 46 min | 13 s | under 1 s | under 1 s |
+| Compress | 12.2 min | 47 min | 13 s | 8 s | 1 s |
+| Restore | 28.0 min | 46 min | 13 s | under 1 s | under 1 s |
 
-The largest project took Koh-i-Noor 25 minutes to compress and 15 to restore, using about 0.8 GB of memory (Andromeda
-needed 1.3 GB). Memory grows with the size of the input: the largest of the other eight projects, 8 MB of Python,
-needed about 1.1 GB.
+*Koh-i-Noor measured on 30 December 2026 (omni 0.2.3), Andromeda on 5 December, Kanzi, `tar+xz` and `zip` on 29 November, all on the same laptop.*
+
+The largest project (pydantic, 6.2 MB of Python) took Koh-i-Noor 4.2 minutes to compress and 10.0 to restore, using about
+1.1 GB of memory (Andromeda needed 1.3 GB). Memory grows with the size of the input; see the
+[Koh-i-Noor page](docs/generations/kohinoor.md#size-speed-and-memory).
 
 **Whole projects.** `omni compress` packs every file of a project, not only the Python files. Here are seven whole
 projects (docs, configuration, images and everything else included), smallest first; again the saving over the original,
@@ -117,6 +121,8 @@ unpacking, not a typical project):
 | matplotlib | 61.06 MB | 66.4% | 54.5% | 56.3% | 55.0% |
 | arcade | 164.08 MB | 52.3% | 42.1% | 43.5% | 42.2% |
 | **all five** | 320.80 MB | 55.2% | 46.1% | 47.5% | 46.4% |
+
+*These two tables and the table of archive sizes below were measured on 25 December 2026 (every tool on the same files). Koh-i-Noor's archives were made again on 29 December 2026 (omni 0.2.3) and have the same size on all twelve.*
 
 The same twelve projects as archive sizes in bytes, with how much larger (+) or smaller (−) Koh-i-Noor's archive is:
 
@@ -149,19 +155,39 @@ The same twelve projects as archive sizes in bytes, with how much larger (+) or 
   9.9% smaller, httpx 8.4%, sphinx 8.1%, arcade 4.0%, flask 13.8%; it does nothing for projects without PNG images.
 - Every file of every archive was restored and compared byte for byte; no file was lost or changed. Andromeda here is the
   Andromeda engine with the same command.
-- Time, one project after another: the first seven took Koh-i-Noor 55 min to compress and 32 to restore (Andromeda 38
-  and 40, Kanzi about 38 s each way); the five others 152 and 78 min. The largest, arcade (164 MB, 2,490 files), took
-  41 min to compress and 17 to restore with 1.5 GB of memory; sphinx (23.6 MB, 2,059 files) 23 and 13 min with about
-  0.9 GB. The image model costs time in proportion to the pixels it codes: compared with unpacking alone it added 11 min
-  to compress and 6 to restore on arcade, 1 and 5 on matplotlib, 2.5 and 2 on pillow, and under 2 min on each of the
-  others. Memory and times for every project are on the
-  [Koh-i-Noor page](docs/generations/kohinoor.md#size-speed-and-memory).
+- Time, one project after another: the first seven took Koh-i-Noor 10 min to compress and 23 to restore (Andromeda 38
+  and 40, Kanzi about 38 s each way); the five others 60 and 60 min. The largest, arcade (164 MB, 2,490 files), took
+  22 min to compress and 10 to restore, with 1.9 and 1.6 GB of memory; sphinx (23.6 MB, 2,059 files) 3.6 and 10.6 min with
+  1.6 and 1.0 GB. The part that looks inside PNG, zip and similar files and codes the pixels of PNG images runs beside the
+  neural engine; on its own it took under a minute on eight of the twelve projects, 2.5 min on sphinx and pillow, 12 on
+  matplotlib and 20 on arcade (compress). Memory and times for every project, and what omni does when memory is short, are
+  on the [Koh-i-Noor page](docs/generations/kohinoor.md#size-speed-and-memory).
 - The image model codes at most 500 MB of pixels per archive (about 0.8 MB per second). Arcade holds about 1.1 GB of
   PNG pixels, so the model took images in file order until the 500 MB were used (416 images) and the rest stayed with `xz`;
   matplotlib (448 MB) fit entirely.
 - The image model works in whole numbers only. Before this release it was checked on Linux, macOS and Windows, on x86-64
   and ARM64: each of the six coded the same test images to the same bytes as the development machine and rebuilt every
   file exactly.
+
+**Koh-i-Noor's time and memory on the twelve whole projects.** One project after another, on a laptop with 16 threads and 7.7 GB of memory (about 5.5 GB of it free) and nothing else running. omni chose how to run: side by side, except for matplotlib's compress, which it ran one after the other. Every file of every archive was restored and compared byte for byte. Peak memory is the largest of the processes the command started.
+
+| project | all files | Koh-i-Noor compress | Koh-i-Noor peak memory | Koh-i-Noor restore | Koh-i-Noor peak memory |
+|---|---|---|---|---|---|
+| flask | 1.81 MB | 0.7 min | 1,005 MB | 1.1 min | 859 MB |
+| attrs | 2.03 MB | 0.5 min | 555 MB | 1.0 min | 490 MB |
+| urllib3 | 2.21 MB | 0.9 min | 773 MB | 2.1 min | 551 MB |
+| trio | 2.43 MB | 1.4 min | 701 MB | 3.0 min | 531 MB |
+| httpx | 3.32 MB | 1.2 min | 820 MB | 1.0 min | 664 MB |
+| poetry | 8.85 MB | 1.8 min | 763 MB | 4.6 min | 569 MB |
+| sphinx | 23.57 MB | 3.6 min | 1,647 MB | 10.6 min | 1,047 MB |
+| virtualenv | 5.98 MB | 1.1 min | 718 MB | 2.8 min | 530 MB |
+| pip | 16.16 MB | 8.9 min | 1,630 MB | 19.9 min | 982 MB |
+| pillow | 73.52 MB | 4.8 min | 1,475 MB | 5.6 min | 1,170 MB |
+| matplotlib | 61.06 MB | 22.7 min | 1,806 MB | 21.5 min | 1,582 MB |
+| arcade | 164.08 MB | 22.3 min | 1,926 MB | 10.0 min | 1,610 MB |
+| **all twelve** | 365.02 MB | 69.8 min | | 83.2 min | |
+
+*Measured on 29 December 2026 with omni 0.2.3. What omni does when memory is short, and the same projects in each of its ways: [Koh-i-Noor page](docs/generations/kohinoor.md#running-within-the-memory-you-have).*
 
 **Where Koh-i-Noor wins by a lot, and where it does not.** The win over Kanzi on whole projects follows one thing: how
 much of the project is files that hold already-compressed data, which Kanzi and `tar+xz` cannot shrink but Koh-i-Noor
@@ -189,8 +215,9 @@ the share of its bytes that sit in such files, and how Koh-i-Noor's archive comp
 - **Where it does not:** projects that hold almost none, such as trio, urllib3 and attrs. There it is about level with
   Kanzi and up to 3.2% larger, because the text, code and configuration files are all that is left to compress. It also
   does not help with JPEG, video or fonts, which are stored as they are.
-- **Speed and memory:** Kanzi takes seconds where Koh-i-Noor takes minutes to hours, and Koh-i-Noor uses up to 1.5 GB of
-  memory on the largest projects.
+- **Speed and memory:** Kanzi takes seconds where Koh-i-Noor takes minutes to hours, and Koh-i-Noor used up to 1.9 GB of
+  memory on the largest projects in its fastest way. When memory is short, omni uses a slower way that needs less (see the
+  [Koh-i-Noor page](docs/generations/kohinoor.md#running-within-the-memory-you-have)).
 - These twelve projects are the ones unpacking and the image model were developed on, so the figures are probably a little
   better than you will see on new projects. The next table is the check on projects that were not used that way.
 
@@ -215,6 +242,8 @@ work with:
 | starlette | 4.03 MB | 2,594,986 | 2,559,042 | +1.4% | 2,617,552 | −0.9% | 2,618,684 | −0.9% | 66% |
 | **all eleven** | 15.69 MB | 5,224,477 | 5,245,308 | −0.4% | 5,711,068 | −8.5% | 5,830,900 | −10.4% | |
 
+*Run on 26 December 2026 (every tool on the same files).*
+
 - **Against Kanzi the result is close to level:** 0.4% smaller in total, smaller on seven of the eleven (by 0.3% to 15.2%)
   and larger on four: jinja by 1.3%, sqlparse by 2.5%, click by 1.6% and starlette by 1.4%. On projects like these the
   difference from Kanzi is small either way, so this table does not show a lead over Kanzi.
@@ -227,7 +256,7 @@ work with:
   reproduced exactly by zlib, which unpacking needs, so they are kept as they are and only the small logo was unpacked.
   For this project the high share therefore does not help, and it is 1.4% larger than Kanzi.
 - All eleven were restored byte for byte. The runs took 39 min to compress and 23 min to restore for all eleven, with at
-  most 553 MB of memory (starlette).
+  most 553 MB of memory (starlette). They were made before the speed-up described above, and were not repeated.
 
 Taken together, the two sets say the same thing: the large wins over Kanzi (11% to 28%) belong to projects that ship a
 lot of compressed data; on ordinary small Python projects Koh-i-Noor is close to level with Kanzi, a little smaller or a
@@ -247,15 +276,21 @@ How this was measured:
 ## Commands
 
 ```
-omni compress <path> [--model NAME] [--out FILE]
+omni compress <path> [--model NAME] [--out FILE] [-v] [-y]
 ```
 Compresses a file or a whole directory into one archive. Every file is kept, not just `.py` (skipping `.git`,
 `__pycache__`, `venv`, `node_modules`, etc.). Python source goes to the neural engine; everything else uses a standard
 compressor, or is stored as it is. Uses your default generation unless `--model` is given. Writes
 `<name>.satish_<generation>` unless `--out` is given.
 
+omni reads the free memory and runs the different kinds of work side by side only when there is enough; otherwise it
+takes a slower way that needs less. The archive is the same either way. `-v` (`--verbose`) says what it found, which way it
+chose and how long each part took. `-y` (`--yes`) goes on without asking when omni expects not to have enough free memory
+(otherwise a terminal is asked, and elsewhere the command stops). Details:
+[Koh-i-Noor page](docs/generations/kohinoor.md#running-within-the-memory-you-have).
+
 ```
-omni decompress <file.satish_*> [--out PATH]
+omni decompress <file.satish_*> [--out PATH] [-v] [-y]
 ```
 Restores the file or directory, using the generation the archive says it needs. Every file is checked before it is
 written; a file that fails its check is not written, and the command exits with an error. Without `--out`, a directory

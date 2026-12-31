@@ -154,19 +154,35 @@ def verify_payload(payload: bytes, model, sizes: list[int]) -> str | None:
     # a file can't hold more tokens than a small multiple of its bytes
     require(sum(counts) == n_tokens and n_copies <= n_tokens)
     require(all(count <= 8 * size + 1024 for count, size in zip(counts, sizes)))
-    if unpack_field is None:    # development sources use another layout
+    if unpack_field is None:    # an engine without the packed fields: nothing more to check
         return None
-    runs, pos = unpack_field(payload, pos, n_copies + 1)
-    distances, pos = unpack_field(payload, pos, n_copies)
-    lengths, pos = unpack_field(payload, pos, n_copies)
-    at = 0
-    for i in range(n_copies):
-        at += runs[i]
-        require(1 <= distances[i] <= at and lengths[i] >= 1)
-        at += lengths[i]
-    require(at + runs[n_copies] == n_tokens)
-    (side_len,) = struct.unpack_from(">I", payload, pos)
-    require(pos + 4 + side_len <= len(payload))
+
+    def check_fields(start: int) -> None:
+        runs, pos = unpack_field(payload, start, n_copies + 1)
+        distances, pos = unpack_field(payload, pos, n_copies)
+        lengths, pos = unpack_field(payload, pos, n_copies)
+        at = 0
+        for i in range(n_copies):
+            at += runs[i]
+            require(1 <= distances[i] <= at and lengths[i] >= 1)
+            at += lengths[i]
+        require(at + runs[n_copies] == n_tokens)
+        (side_len,) = struct.unpack_from(">I", payload, pos)
+        require(pos + 4 + side_len <= len(payload))
+
+    # The released engine writes the three packed fields right after the twelve bytes above. The development sources of the
+    # engine (OMNI_ENGINE_SRC) have since added two bytes before them (the smallest match length, and a 0/1 flag), so the
+    # payload is taken in whichever of the two layouts the rest of it fits. A damaged payload fits neither.
+    first_problem = None
+    for skip in (0, 2):
+        try:
+            if skip:
+                require(payload[pos] >= 1 and payload[pos + 1] <= 1)
+            check_fields(pos + skip)
+            return None
+        except Exception as e:  # noqa: BLE001 - any failure to read the fields in this layout means "not this layout"
+            first_problem = first_problem or e
+    raise ValueError(_DAMAGED) from first_problem
     return None
 
 

@@ -12,7 +12,7 @@
 > An Andromeda archive may not open on a computer with a different processor.
 
 **On this page:** [Use it](#use-it) · [The processor limitation](#the-processor-limitation) ·
-[If a restore fails](#if-a-restore-fails) · [Problem in omni 0.2.2](#problem-in-omni-022-lost-files) ·
+[Speed and memory](#speed-and-memory) · [If a restore fails](#if-a-restore-fails) · [Problem in omni 0.2.2](#problem-in-omni-022-lost-files) ·
 [Rare coding fault](#rare-fault-in-the-final-coding-step) · [Move to Koh-i-Noor](#move-to-koh-i-noor) ·
 [Very old archives](#very-old-archives)
 
@@ -42,6 +42,16 @@ processor instructions did not fix it.
 
 This applies to every Andromeda archive, whether made by omni 0.2.2 or a later release. Open it on the computer that
 created it, with the same software installed. [Koh-i-Noor](kohinoor.md) does not rely on those calculations.
+
+## Speed and memory
+
+The ways of running that fit the free memory (side by side, one after the other, low-memory) belong to
+[Koh-i-Noor](kohinoor.md#running-within-the-memory-you-have). Andromeda gives omni no memory estimate, so omni always
+runs its steps one after the other (`omni compress -v` says so). Andromeda does not use Koh-i-Noor's unpacking either:
+files that are already compressed (PNG, zip, gzip, PDF) are stored as they are, as in omni 0.2.2.
+
+omni 0.2.3 does not change how Andromeda codes. An Andromeda archive made by 0.2.3 is the same, byte for byte, as the one
+0.2.2 makes, and each version opens the other's (checked on one small project).
 
 ## If a restore fails
 

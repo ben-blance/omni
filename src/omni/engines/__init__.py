@@ -57,6 +57,22 @@ An engine may also provide:
         stream whenever those files total at most GENERIC_MAX_BYTES. Raise
         ValueError if the data is damaged; the other files are still restored.
         The archive's engine format number says which engine reads it.
+    set_progress(callback) -> None
+        callback(done: int, total: int) is called every few hundred units of work (tokens) while compress or decompress run,
+        so that the CLI can show how far it is and how long is left; set_progress(None) removes it. The callback cannot
+        change the result and an error in it is ignored. Engines that don't provide it show elapsed time only.
+    The CLI works on lanes that don't depend on each other side by side, in threads: compress and compress_generic (restore:
+    decompress and decompress_generic) can be called at the same time, for different data. An engine's functions must not
+    share state that makes that unsafe. (The callback of set_progress is only ever set for compress and decompress.)
+    memory_estimate(sizes: list[int], operation: str) -> int | None
+        Bytes of memory that `operation` needs on top of what the process holds once the model is loaded, for Python files of
+        these sizes (an estimate that errs high): operation is "compress", "compress_low_memory" (see below) or "decompress";
+        None for one it has no estimate for. The CLI reads the free memory when it starts and runs the lanes side by side, one
+        after the other, or one after the other with the low-memory way, whichever is the fastest that fits (omni/_memory.py).
+        An engine without it (or one that gives None for "compress" / "decompress") is never run side by side with an unknown
+        need: its lanes run one after the other, unless the user chooses with OMNI_LANES.
+    The option "low_memory" (name it in OPTIONS; the CLI sets it itself, no flag): compress(..., {"low_memory": True}) must write
+        exactly the same bytes as without it, using less memory and more time.
     WARNING = "..."
         Marks the engine's generations as legacy. The CLI shows the text when
         one is installed, on every compression and when a restore fails.
